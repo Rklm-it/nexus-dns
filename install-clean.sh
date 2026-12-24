@@ -10,18 +10,15 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -z "$(ss -Hltn '( sport = :80 or sport = :443 or sport = :853 or sport = :5353 )')" ]] || { echo "Required ports occupied"; exit 1; }
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
 apt-get update
-apt-get install -y unbound dns-root-data certbot nginx dnsutils curl
+apt-get install -y unbound dns-root-data certbot dnsutils curl nftables
 # Keep the distribution resolver disabled; use a dedicated configuration.
 systemctl stop unbound
 install -m 644 "$repo/deploy/clean-unbound.conf" /etc/unbound/nexus-clean.conf
 # Debian/Ubuntu package normally initializes the trust anchor.
 test -s /var/lib/unbound/root.key || { echo "Missing DNSSEC trust anchor"; exit 1; }
 unbound-checkconf /etc/unbound/nexus-clean.conf
-# Public TLS frontend is a second Unbound instance, with the same recursive
-# backend over loopback. TLS and HTTP/2 support must be present in the package.
-certbot certonly --standalone --preferred-challenges http --non-interactive --agree-tos --register-unsafely-without-email -d "$domain" --pre-hook 'systemctl stop nginx' --post-hook 'systemctl start nginx'
-# Stop the unused web server on this dedicated machine.
-systemctl disable --now nginx
+# Unbound serves encrypted listeners directly. HTTP/2 support is required.
+certbot certonly --standalone --preferred-challenges http --non-interactive --agree-tos --register-unsafely-without-email -d "$domain"
 install -d -m 750 -o root -g unbound /etc/unbound/nexus-tls
 install -m 640 -o root -g unbound "/etc/letsencrypt/live/$domain/privkey.pem" /etc/unbound/nexus-tls/key.pem
 install -m 644 "/etc/letsencrypt/live/$domain/fullchain.pem" /etc/unbound/nexus-tls/cert.pem
@@ -46,7 +43,46 @@ cat > /etc/systemd/system/unbound.service.d/nexus-clean.conf <<'EOF'
 ExecStart=
 ExecStart=/usr/sbin/unbound -d -c /etc/unbound/nexus-clean.conf
 EOF
+# Block public plaintext DNS, including UDP on encrypted listener ports.
+cat > /etc/unbound/nexus-clean-firewall.nft <<'EOF'
+table inet nexus_clean {
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname != "lo" udp dport { 53, 443, 853, 5353 } drop
+        iifname != "lo" tcp dport { 53, 5353 } drop
+    }
+}
+EOF
+cat > /etc/systemd/system/nexus-clean-firewall.service <<'EOF'
+[Unit]
+Before=unbound.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/unbound/nexus-clean-firewall.nft
+[Install]
+WantedBy=multi-user.target
+EOF
+cat >> /etc/systemd/system/unbound.service.d/nexus-clean.conf <<'EOF'
+[Unit]
+Requires=nexus-clean-firewall.service
+After=nexus-clean-firewall.service
+EOF
+install -d /etc/letsencrypt/renewal-hooks/deploy
+cat > /etc/letsencrypt/renewal-hooks/deploy/nexus-clean <<'EOF'
+#!/bin/bash
+set -eu
+[[ "$RENEWED_LINEAGE" = "/etc/letsencrypt/live/DOMAIN_PLACEHOLDER" ]] || exit 0
+install -m 640 -o root -g unbound "$RENEWED_LINEAGE/privkey.pem" /etc/unbound/nexus-tls/key.pem
+install -m 644 "$RENEWED_LINEAGE/fullchain.pem" /etc/unbound/nexus-tls/cert.pem
+unbound-checkconf /etc/unbound/nexus-clean.conf
+systemctl restart unbound
+EOF
+sed -i "s/DOMAIN_PLACEHOLDER/$domain/" /etc/letsencrypt/renewal-hooks/deploy/nexus-clean
+chmod 755 /etc/letsencrypt/renewal-hooks/deploy/nexus-clean
 systemctl daemon-reload
+systemctl enable --now nexus-clean-firewall.service
+systemctl enable --now certbot.timer
 systemctl enable --now unbound
 dig @127.0.0.1 -p 5353 cloudflare.com A +dnssec +time=3 +tries=1 | grep -q 'status: NOERROR'
 dig @127.0.0.1 -p 5353 dnssec-failed.org A +time=3 +tries=1 | grep -q 'status: SERVFAIL'
