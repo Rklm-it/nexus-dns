@@ -10,9 +10,8 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ -z "$(ss -Hltn '( sport = :80 or sport = :443 or sport = :853 or sport = :5353 )')" ]] || { echo "Required ports occupied"; exit 1; }
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
 apt-get update
-apt-get install -y unbound dns-root-data certbot dnsutils curl nftables
+apt-get install -y unbound dns-root-data certbot dnsutils curl nftables python3
 # Keep the distribution resolver disabled; use a dedicated configuration.
-systemctl stop unbound
 install -m 644 "$repo/deploy/clean-unbound.conf" /etc/unbound/nexus-clean.conf
 # Debian/Ubuntu package normally initializes the trust anchor.
 test -s /var/lib/unbound/root.key || { echo "Missing DNSSEC trust anchor"; exit 1; }
@@ -83,10 +82,35 @@ chmod 755 /etc/letsencrypt/renewal-hooks/deploy/nexus-clean
 systemctl daemon-reload
 systemctl enable --now nexus-clean-firewall.service
 systemctl enable --now certbot.timer
-systemctl enable --now unbound
+systemctl enable unbound
+systemctl restart unbound
 dig @127.0.0.1 -p 5353 cloudflare.com A +dnssec +time=3 +tries=1 | grep -q 'status: NOERROR'
 dig @127.0.0.1 -p 5353 dnssec-failed.org A +time=3 +tries=1 | grep -q 'status: SERVFAIL'
 # Verify HTTPS certificate and DNS wire response with a known query.
 curl --fail --silent --show-error --max-time 10 --resolve "$domain:443:127.0.0.1" \
   -H 'accept: application/dns-message' "https://$domain/dns-query?dns=AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE" -o /dev/null
+install -m 755 "$repo/deploy/clean-probe.py" /usr/local/bin/nexus-clean-probe
+/usr/local/bin/nexus-clean-probe "$domain" 127.0.0.1
+cat > /etc/systemd/system/nexus-clean-health.service <<EOF
+[Unit]
+After=unbound.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nexus-clean-probe $domain 127.0.0.1
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+EOF
+cat > /etc/systemd/system/nexus-clean-health.timer <<'EOF'
+[Unit]
+Description=Clean DNS health check
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now nexus-clean-health.timer
 echo "Clean DNS ready: https://$domain/dns-query ; tls://$domain"
